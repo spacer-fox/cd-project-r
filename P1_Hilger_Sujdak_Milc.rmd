@@ -1,0 +1,483 @@
+---
+title: "Projekt 1 – CD Projekt: ARIMAX-GARCHX"
+author: "Hilger, Sujdak, Milc"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: '2'
+  html_document:
+    toc: true
+    toc_depth: 2
+---
+Wykorzystanymi danymi są notowania CD Red Project od 1 stycznia 2020 do 1 stycznia 2026. Dane zostały pobrane z serwisu stooq.pl
+```{r}
+#dane - notowania CD Red Project od 1 stycznia 2020 do 1 stycznia 2026
+dane <- read.csv("cdr_d.csv")
+
+head(dane)
+```
+```{r}
+range(dane$Data)
+```
+```{r}
+nrow(dane)
+```
+
+
+```{r}
+library(tidyverse)
+dane <- dane |> mutate(lsz = log(Zamkniecie/lag(Zamkniecie))) |> slice(-1)
+head(dane)
+
+#logarytmiczne stopy zwrotu: Zamknięcie / opóźnione Zamnięcie
+#mutate dodaje nową kolumnę, log - logarytm, slice - usuwa pierwszy wiersz (nie ma go z czego obliczyć)
+```
+
+```{r}
+library(patchwork)   # do zestawienia dwóch wykresów jeden pod drugim
+
+dane_wyk <- dane |> mutate(Data = as.Date(Data))
+
+p_cena <- ggplot(dane_wyk, aes(Data, Zamkniecie)) +
+  geom_line(colour = "steelblue") +
+  labs(title = "CD Projekt – cena zamknięcia", x = NULL, y = "PLN")
+
+p_stopy <- ggplot(dane_wyk, aes(Data, lsz)) +
+  geom_line(colour = "grey30", linewidth = 0.3) +
+  geom_hline(yintercept = 0, colour = "red", linetype = "dashed") +
+  labs(title = "Logarytmiczne dzienne stopy zwrotu", x = NULL, y = "lsz")
+
+p_cena / p_stopy
+```
+Wykres ceny pokazuje pewien trend i spadek ceny po premierze Cyberpunka w grudniu 2020r.
+Stopy zwrotu wykazują wahania (zarówno mniejsze, jak i większe).
+
+# 2. Własności stóp zwrotu
+
+## Kształt rozkładu
+
+```{r}
+
+sd(dane$lsz) # zwykle małe
+summary(dane$lsz)
+```
+
+```{r}
+library(moments)
+skewness(dane$lsz) # skośność jest bliska 0 i ujemna, mamy lewostronną asmetrię
+```
+```{r}
+kurtosis(dane$lsz) # kurtoza wysoka, mamy grube ogony - mierzy koncentracje wokół wartości średniej
+```
+
+```{r}
+# odchodzimy od rozkładu normalnego w ogonach
+qqnorm(dane$lsz);qqline(dane$lsz, col = "red")
+```
+
+## Autokorelacja
+
+```{r}
+
+Box.test(dane$lsz) # test autokorelacji
+```
+H0: stopy zwrotu są niezależne, H1: autokorelacja
+p-value = 0.6995 > 0.05 - nie mamy podstaw do odrzucenia H0, są niezależne
+
+```{r}
+acf(dane$lsz) #wykres funkcji autokorelcji
+```
+Korelacja między stopą zwrotu w czasie t, a w czasie t-k delikatnie wychodzi tylko 13, 14 - sugeruje to brak autokorelacji i q=0
+
+```{r}
+pacf(dane$lsz, lag.max = 15) #cząstkowa autokorelacja do pierwszy 15 dni
+```
+
+Opóźnienie 14 jest statystycznie istotne, ale tak wysoki wynik w przypadku tak późnego opóźnienia
+to prawdopodobnie szum statystyczny - do AR potencjalnie p = 14
+```{r}
+# Test Ljung-Boxa – H0: brak autokorelacji do rzędu m, H1: autokorelacja występuje
+Box.test(dane$lsz, lag = 10, type = "Ljung-Box")
+```
+```{r}
+Box.test(dane$lsz, lag = 20, type = "Ljung-Box")
+```
+Oba testy Ljung-Boxa wykazały że nie ma podstaw do odrzucenia H0.
+
+## Stacjonarność
+
+```{r}
+library(urca)
+
+#test ADF - do formalnego określania stacjonarności oraz stopnia integracji
+#H0: szereg ma pierwiastek jednostkowy (jest niestacjonarny)
+
+test <- ur.df(dane$Zamkniecie, type = "none")
+summary(test)
+```
+Test wykazał brak podstaw do odrzucenia hipotezy zerowej, co oznacza, że szereg jest niestacjonarny (-0.6977 > 1.95)
+
+```{r}
+# testy na przyrostach - badanie stopnia integracji
+test <- ur.df(diff(dane$Zamkniecie), type = "none") #na pierwszych różnicach
+summary(test)
+```
+Test wykazał, że pierwsze pierwsze różnice są stacjonarne (-28.0696 > 1.95 )
+```{r}
+# stacjonarność wokół trendu - model z wyrazem wolnym i trendem
+test <- ur.df(diff(dane$Zamkniecie), type = "trend")
+summary(test)
+```
+Przyrosty cen nie wykazują trendu.
+
+```{r}
+#test na stopach zwrotu
+summary(ur.df(dane$lsz, type = "drift", selectlags = "AIC"))
+```
+Stopy zwrotu są stacjonarne, więc w modelu ARIMA przyjmiemy d=0. Wyraz wolny jest nieistotny (p=0.92).
+```{r}
+#test na cenach
+summary(ur.df(dane$Zamkniecie, type = "trend", selectlags = "AIC"))
+```
+Test pokazuje, że ceny zachowują się jak błądzenie losowe.
+
+# 3. Zmienne egzogeniczne
+
+```{r}
+#zmienna numeryczna - kurs usd - pln w tym samym okresie
+#(CD Red Projects uzyskuje zasadniczą większość przychodów w usd, choć działa w Polsce)
+usd <- read.csv("usdpln_d.csv")
+usd <- usd |> mutate(usd_lsz = log(Zamkniecie/lag(Zamkniecie))) |> slice(-1)
+head(usd)
+```
+
+
+```{r}
+#zmienna binarna - kilka ważnych dla spółki dat:
+#2020-01-17 - przesunięcie premiery Cyberpunka
+#2020-06-18 - drugie przesunięcie premiery
+#2020-12-10 - premiera Cyberpunk 2077
+#2022-02-15 - premiera aktualizacji Cyberpunk 2077
+#2022-10-04 - ogłoszenie długoterminowej strategii
+#2023-09-26 - premiera dodatku Cyberpunk 2077: Phantom Liberty
+#2024-12-13 - zapowiedź Wiedźmina 4
+
+dane_model <- dane |>
+  left_join(usd, by = "Data") |>
+  mutate(
+    wydarzenia = ifelse(Data %in% as.Date(c("2020-01-17","2020-06-18","2020-12-10", "2022-02-15", "2022-10-04", "2023-09-26","2024-12-13")), 1, 0)
+  )
+
+head(dane_model)
+```
+```{r}
+# czy są dni sesyjne, gdzie GPW nie ma kursu USD/PLN?
+sum(is.na(dane_model$usd_lsz))
+```
+
+# 4. Podział na zbiór uczący i testowy
+
+```{r}
+library(lubridate)
+
+dane_model <- dane_model |>
+  mutate(Data = as.Date(Data)) |> #zmieniamy typ
+  arrange(Data) #układamy chronologicznie na wszelki wypadek
+
+max_date <- max(dane_model$Data)
+cut_date <- max_date %m-% months(1) #wyciągamy dane dla ostatniego miesiąca
+
+dane_train <- dane_model |> filter(Data <= cut_date)
+dane_test  <- dane_model |> filter(Data > cut_date)
+```
+
+```{r}
+#zakres dat testowych
+range(dane_test$Data)
+```
+
+```{r}
+#liczba testowych sesji
+nrow(dane_test)
+```
+
+# 5. Model ARIMAX-GARCHX
+
+## ARIMAX – wybór rzędu
+
+```{r}
+# Model ARIMAX
+#d = 1 - poziomy cen są niestacjonarne, pracujemy na stopach zwrotu (które są przyrostami), więc d=0
+# z ACF q=0
+#PACF wskazuje na p={1,14}
+
+library(forecast)
+library(lmtest)
+
+
+xreg_train <- as.matrix(dane_train[, c("usd_lsz", "wydarzenia")])
+
+# Sprawdzamy parametry funkcją
+model_arimax_auto <- auto.arima(
+  dane_train$lsz,
+  d = 0,                 # bo pracujemy na stopach zwrotu
+  xreg = xreg_train,
+  ic = "aicc",            # Kryterium informacyjne Akaikego z poprawką na małą próbę
+  stepwise = FALSE,      # bez krokowej optymalizacji
+  approximation = FALSE  # metoda największej wiarygodności
+)
+
+summary(model_arimax_auto)
+```
+
+```{r}
+coeftest(model_arimax_auto)
+```
+Wyniki:
+powstaje model ARIMA(2,0,3) 
+* p=2 (stopy zwrotu zależą od 2 poprzednich dni)
+* q=3 (szoki z ostatnich 3 dni)
+* d=0 (poziom integracji, narzucone, bo stopy zwrotu są stacjonarne)
+
+* Jeśli |z| > 1.96, parametr jest statystycznie istotny
+* Tylko ma3 jest nieistotne, więc mogłaby być ARIMA(2,0,2)
+* zarówno kurs usd pln jak i ważne daty są istotne statystyczne
+* kurs - współczynnik -0.3341 - osłabienie złotówki względem dolara (dodatnia stopa zwrotu na kursie USD/PLN) przekłada się negatywnie na dzienne stopy zwrotu akcji spółki
+* wydarzenia - współczynnik -0.0332 - w dniach premier/kluczowych ogłoszeń stopa zwrotu była minimalnie niższa, prawdopodobnie efekt realizacji zysków przez inwestorów
+
+
+## Diagnostyka ARIMAX
+
+```{r}
+library(FinTS)
+library(tseries)
+
+reszty <- residuals(model_arimax_auto) #zapisujemy reszty z modelu
+fit_vals <- fitted(model_arimax_auto) #zapisujemy wartości dopasowania
+
+#Autokorelacja reszt
+
+checkresiduals(model_arimax_auto)
+#H0: reszty są niezależne
+# p-value = 0.04728 < 0.05 - mamy autokorelację
+```
+
+```{r}
+#Test Ljung-Boxa
+test_lb <- Box.test(reszty, lag = 10, type = "Ljung-Box")
+print(test_lb)
+```
+p-value = 0.341 > 0.05
+Wartość p-value nie wskazuje na autokorelcję, różnica wynika z różnicy w stopniach swobody - Ljung-Box przyjmuje 10, checkresiduals liczy na podstawie modelu.
+
+
+```{r}
+#ARIMA(2,0,2) - sprawdzamy, czy będzie bez autokorelacji
+model_202 <- Arima(dane_train$lsz, order = c(2, 0, 2), xreg = xreg_train)
+checkresiduals(model_202)
+#p-value = 0.3299 > 0.05 - nie ma autokorelacji
+```
+
+```{r}
+#Heteroskedastyczność
+reszty_202 <- residuals(model_202)
+
+
+# Autokorelacja kwadratów reszt - wykres
+acf(reszty_202^2, main = "ACF dla kwadratów reszt (ARIMAX 2,0,2)")
+```
+Część wykracza silnie poza pasmo ufności oraz widać efekt skupienia zmienności. Dodatkowo występuje autokorelacja kwadratów błędów.
+```{r}
+# Formalny test ARCH-LM - dla dwoch różnych opóźnień
+test_arch_5  <- FinTS::ArchTest(reszty_202, lags = 5)
+test_arch_10 <- FinTS::ArchTest(reszty_202, lags = 10)
+#H0: brak efektu ARCH (homoskedastyczność / stała wariancja reszt)
+
+print(test_arch_5)
+```
+Małe p-value jest efektem ARCH, wariacja zmienia się w czasie.
+```{r}
+print(test_arch_10)
+#jak wyżej
+
+#wskazuje, że warto zrobić GARCH
+```
+
+```{r}
+#rozkład reszt
+test_jb <- jarque.bera.test(reszty_202)
+print(test_jb)
+
+#H0: reszty mają rozkład normalny
+#malutkie p-value - nie mają rozkładu normalnego
+```
+Klasyczny GARCH z założeniem normalności błędu będzie niedoszacowywał ryzyka rynkowego.
+W połączonym modelu ARIMAX-GARCHX trzeba wybrać rozkład o grubych ogonach (np. t-Studenta).
+
+```{r}
+#stabilność
+plot(model_202)
+```
+```{r}
+# odwrotności pierwiastków wielomianów AR i MA oraz ich moduły
+# moduł < 1  -> wewnątrz koła jednostkowego (AR: stacjonarny, MA: odwracalny)
+# moduł bliski 1 -> na granicy
+
+ar_coef <- coef(model_202)[c("ar1", "ar2")]
+ma_coef <- coef(model_202)[c("ma1", "ma2")]
+
+ar_inv <- 1 / polyroot(c(1, -ar_coef))   # wielomian AR: 1 - φ1 L - φ2 L^2
+ma_inv <- 1 / polyroot(c(1,  ma_coef))   # wielomian MA: 1 + θ1 L + θ2 L^2
+
+data.frame(
+  wielomian = c("AR", "AR", "MA", "MA"),
+  odwrotny_pierwiastek = round(c(ar_inv, ma_inv), 3),
+  modul = round(Mod(c(ar_inv, ma_inv)), 3)
+)
+```
+Model stacjonarny i odwracalny, ale pierwiastki leżą na samym brzegu koła jednostkowego. Oznacza to, że model jest na granicy niestacjonarności i nieodwacalności, przez co oszacowania są niestabilne.
+
+
+## ARIMAX(1,0,1)
+
+```{r}
+# Estymujemy ARIMA(1,0,1)
+model_arimax_101 <- Arima(
+  dane_train$lsz,
+  order = c(1, 0, 1),
+  xreg = xreg_train
+)
+
+#sprawdzamy stabilność
+autoplot(model_arimax_101)
+```
+
+```{r}
+# Sprawdzamy autokorelację reszt
+checkresiduals(model_arimax_101)
+```
+Model nie ma autokorelacji reszt.
+```{r}
+#heteroskedastyczność
+FinTS::ArchTest(residuals(model_arimax_101), lags = 5)
+
+#bierzemy model ARIMA(1,0,1)
+```
+
+## ARIMAX(1,0,1)-GARCHX(1,1) z rozkładem t-Studenta
+
+```{r}
+library(rugarch)
+
+#model GARCH
+spec_garch <- ugarchspec(
+  # Równanie średniej: ARIMAX(1,0,1) ze zmiennymi egzogenicznymi
+  # Jaka będzie oczekiwana stopa zwrotu akcji w dniu t?
+  mean.model = list(
+    armaOrder = c(1, 1),
+    include.mean = TRUE,
+    external.regressors = xreg_train
+  ),
+
+  # w ARIMA zakładamy, że epsilon to biały szum, w modelu łączonym rozbijamy go na dwie składowe:
+  # h - zmienna w czasie wariancja warunkowa (poziom ryzyka/zmienności w dniu t)
+  # z - standaryzowany błąd losowy o średniej 0 i wariancji 1 z rozkładu t-Studenta (w tym przypadku_)
+
+  # Równanie wariancji: GARCH(1,1) z wpływem wydarzeń na zmienność
+  # Jakie jest ryzyko / zmienność notowań w dniu t?
+  variance.model = list(
+    model = "sGARCH",
+    garchOrder = c(1, 1),
+    external.regressors = as.matrix(dane_train$wydarzenia) # wpływ premier na ryzyko
+  ),
+
+  # Rozkład błędów: t-Studenta (uwzględnia grube ogony)
+  distribution.model = "std"
+)
+
+# Estymacja modelu metodą największej wiarygodności
+fit_arimax_garchx <- ugarchfit(
+  spec = spec_garch,
+  data = dane_train$lsz,
+  solver = "hybrid" #sprawdz różne solvery, aż w końcu któryś osiągnie cel
+)
+show(fit_arimax_garchx)
+```
+Krok po kroku:
+1. Model ARIMAX przewiduje oczekiwaną stopę zwrotu na podstawie historii notowań, kursu USD/PLN oraz kalendarza premier
+2. Obliczana jest różnica między rzeczywistą stopą zwrotu a prognozą z ARIMAX.
+3. KWadrat tego błędu trafia do równania GARCHX, które dostosowuje szerokość pasma ryzyka (wariancji h) na kolejny dzień
+4. Korekta przedziałów ufności - kiedy mamy duże turbulencje h rośnie, rozszerzając przedziały ufności dla prognoz ARIMAX
+
+Wyniki:
+* bierzemy robust, bo są odporne na heteroskedastyczność
+* ar1 - p-value 0.002105 - istotne
+* ma1 - p-value 0,000169 - istotne
+* mxreg1 czyli kurs usd pln - istotne - -0.329780 - osłabienie pln przekłada się na spadek stóp zwrotu
+* mxreg2 czyli wydarzenia - nieistone (inaczej niż w samej ARIMA)
+* stała mu - przeciętna dzienna stopa zwrotu - jest nieistona
+
+alfa1 - istotna i wysoka reakcja na szoki z dnia poprzedniego
+b1 - istotna i wysoka pamięć poziomu ryzyka z dnia poprzedniego
+
+alfa + beta <1 - stacjonarny
+
+shape - kształt rozkład - stopnie swobody - 4, potwierdza grube ogony
+
+Ljung-Box - p-value >0.05 przy wszystkich opóźnieniach, nie ma autokorelacji reszt
+ARCH LM - p-value >0.5 przy wszystkic opóźnienaich - nie ma heteroskedastyczności
+
+
+# 6. Prognoza krocząca na ostatni miesiąc
+
+```{r}
+# prognoza krocząca na pełnym zbiorze danych
+spec_roll <- ugarchspec(
+  mean.model = list(
+    armaOrder = c(1, 1),
+    include.mean = TRUE,
+    external.regressors = as.matrix(dane_model[, c("usd_lsz", "wydarzenia")])
+  ),
+  variance.model = list(
+    model = "sGARCH",
+    garchOrder = c(1, 1),
+    external.regressors = as.matrix(dane_model$wydarzenia)
+  ),
+  distribution.model = "std"
+)
+
+# Prognoza krocząca na próbce testowej
+roll_fit <- ugarchroll(
+  spec = spec_roll,
+  data = dane_model$lsz,
+  n.ahead = 1,
+  forecast.length = nrow(dane_test),
+  refit.every = 5,            # Okresowa aktualizacja parametrów co 5 dni (tydzień giełdowy)
+  refit.window = "recursive", # Okno rozszerzające się (dołączanie nowych obserwowanych dni)
+  solver = "hybrid"
+)
+
+df_forecast <- as.data.frame(roll_fit)
+
+y_real     <- df_forecast$Realized
+y_pred     <- df_forecast$Mu
+sigma_pred <- df_forecast$Sigma
+
+# Miary dokładności prognozy
+rmse  <- sqrt(mean((y_real - y_pred)^2))
+mae   <- mean(abs(y_real - y_pred))
+mda   <- mean(sign(y_real) == sign(y_pred)) * 100
+in_ci <- mean(y_real >= (y_pred - 1.96 * sigma_pred) & y_real <= (y_pred + 1.96 * sigma_pred)) * 100
+
+
+cat(sprintf("RMSE : %.5f (%.3f%%)\n", rmse, rmse * 100))
+cat(sprintf("MAE  : %.5f (%.3f%%)\n", mae, mae * 100))
+cat(sprintf("MDA: %.2f%%\n", mda))
+cat(sprintf("Pokrycie przedziału ufności 95%%: %.2f%%\n", in_ci))
+```
+RMSE (2,244%) i MAE (1,64%) - przeciętny błąd punktowy, całkiem niezły wynik
+MDA - procent dni, w które model trafnie przewidział kierunek zmian (spadek / wzzrost) - lepiej niż losowo (57,89%)
+pokrycie przedziału ufności - model prawidłowo dostosowuje szerokość pasma niepewności w okresach podwyższonej i obniżonej zmienności
+
+
+# Wnioski

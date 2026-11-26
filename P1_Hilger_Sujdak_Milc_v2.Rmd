@@ -1,0 +1,840 @@
+---
+title: "Modelowanie dziennych stóp zwrotu CD PROJEKT: ARIMAX i ARIMAX-GARCHX"
+subtitle: "Notowania od 2 stycznia 2020 do 30 grudnia 2025"
+author: "Hilger, Sujdak, Milc"
+date: "`r format(Sys.Date(), '%d.%m.%Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 4.5, fig.align = "center")
+
+# Funkcje pomocnicze do wypisywania liczb w tekście (przecinek dziesiętny)
+f   <- function(x, d = 3) formatC(x, format = "f", digits = d, decimal.mark = ",")
+pv  <- function(p) ifelse(p < 0.001, "p-value < 0,001", paste("p-value =", f(p, 3)))
+pct <- function(x, d = 2) paste0(f(100 * x, d), "%")
+```
+
+```{r pakiety-instalacja, eval=FALSE}
+# Jednorazowa instalacja pakietów (nie uruchamia się podczas knitowania)
+install.packages(c("tidyverse", "moments", "urca", "forecast", "lmtest", "sandwich",
+                   "FinTS", "tseries", "rugarch"))
+```
+
+```{r pakiety}
+library(tidyverse)   # zawiera m.in. dplyr i lubridate
+library(moments)
+library(urca)
+library(forecast)
+library(lmtest)
+library(sandwich)    # odporne błędy standardowe w regresji liniowej
+library(FinTS)
+library(tseries)
+library(rugarch)
+```
+
+# Dane
+
+Analizujemy dzienne notowania spółki CD PROJEKT S.A. na GPW, kurs USD/PLN i indeks WIG.
+Wszystkie trzy szeregi pobrano z serwisu stooq.pl. Kolumnę `Data` od razu zamieniamy na
+typ `Date`, żeby łączenie szeregów i porównania dat działały poprawnie.
+
+```{r dane}
+dane <- read.csv("cdr_d.csv") |>
+  mutate(Data = as.Date(Data)) |>
+  arrange(Data)
+
+head(dane)
+range(dane$Data)
+```
+
+Liczymy **logarytmiczne** stopy zwrotu: $r_t = \ln(P_t / P_{t-1})$, gdzie $P_t$ to cena
+zamknięcia. Dla pierwszej obserwacji nie da się policzyć stopy zwrotu (brak dnia
+poprzedniego), dlatego usuwamy pierwszy **wiersz** (`slice(-1)`).
+
+```{r stopy-zwrotu}
+dane <- dane |>
+  mutate(lsz = log(Zamkniecie / lag(Zamkniecie))) |>
+  slice(-1)
+
+head(dane)
+```
+
+Po tej operacji mamy `r nrow(dane)` obserwacji dziennych stóp zwrotu.
+
+```{r wykres-cen, fig.height=6}
+par(mfrow = c(2, 1), mar = c(3, 4, 2, 1))
+
+plot(dane$Data, dane$Zamkniecie, type = "l", col = "steelblue",
+     main = "CD PROJEKT – cena zamknięcia", xlab = "", ylab = "PLN")
+abline(v = as.Date("2020-12-10"), col = "grey50", lty = 2)   # premiera Cyberpunk 2077
+
+plot(dane$Data, dane$lsz, type = "l", col = "grey30", lwd = 0.5,
+     main = "Logarytmiczne dzienne stopy zwrotu", xlab = "", ylab = "lsz")
+abline(h = 0, col = "red", lty = 2)
+
+par(mfrow = c(1, 1))
+```
+
+```{r wykres-cen-pomoc, include=FALSE}
+i_max <- which.max(dane$Zamkniecie)
+i_min <- which.min(dane$Zamkniecie)
+```
+
+Maksimum (`r f(dane$Zamkniecie[i_max], 0)` zł) cena osiągnęła
+`r format(dane$Data[i_max], "%d.%m.%Y")`, kilka miesięcy przed premierą *Cyberpunk 2077*
+(przerywana linia). Po premierze nastąpił gwałtowny spadek, a minimum
+(`r f(dane$Zamkniecie[i_min], 0)` zł) przypadło `r format(dane$Data[i_min], "%d.%m.%Y")`.
+Później kurs częściowo odrobił straty. Ceny nie mają więc stałego trendu, tylko wyraźne
+okresy wzrostów i spadków. Na wykresie stóp zwrotu widać **skupianie zmienności**: okresy
+dużych wahań (zwłaszcza przełom 2020 i 2021) przeplatają się z okresami spokojniejszymi.
+
+# Statystyki opisowe
+
+```{r opisowe}
+sd(dane$lsz)
+summary(dane$lsz)
+skewness(dane$lsz)
+kurtosis(dane$lsz)
+```
+
+- Odchylenie standardowe wynosi `r pct(sd(dane$lsz))` dziennie. Średnia stopa zwrotu jest
+  praktycznie zerowa (`r f(mean(dane$lsz), 5)`), co jest typowe dla dziennych stóp zwrotu.
+- Skośność wynosi `r f(skewness(dane$lsz))`. Jest ujemna, czyli rozkład ma **asymetrię
+  lewostronną**: duże spadki zdarzają się częściej niż równie duże wzrosty.
+- Kurtoza wynosi `r f(kurtosis(dane$lsz))`. Funkcja `moments::kurtosis()` zwraca kurtozę
+  „surową”, dla której rozkład normalny ma wartość 3, więc kurtoza nadwyżkowa to
+  `r f(kurtosis(dane$lsz) - 3)`. Rozkład jest **leptokurtyczny**: ma wyższy szczyt
+  i grubsze ogony niż rozkład normalny, czyli skrajne stopy zwrotu występują częściej, niż
+  przewiduje rozkład normalny.
+
+```{r qqplot}
+qqnorm(dane$lsz)
+qqline(dane$lsz, col = "red")
+```
+
+Wykres kwantyl-kwantyl potwierdza odejście od rozkładu normalnego w obu ogonach: punkty na
+końcach wyraźnie odchylają się od czerwonej linii.
+
+# Autokorelacja stóp zwrotu
+
+```{r autokorelacja}
+bp   <- Box.test(dane$lsz)                                 # Box-Pierce, 1 opóźnienie
+lb10 <- Box.test(dane$lsz, lag = 10, type = "Ljung-Box")
+lb20 <- Box.test(dane$lsz, lag = 20, type = "Ljung-Box")
+bp
+lb10
+lb20
+```
+
+```{r acf-pacf}
+acf(dane$lsz)                  # funkcja autokorelacji
+pacf(dane$lsz, lag.max = 15)   # cząstkowa autokorelacja, 15 pierwszych opóźnień
+
+pasmo <- qnorm(0.975) / sqrt(nrow(dane))
+acf_val  <- acf(dane$lsz, plot = FALSE)$acf[-1]
+pacf_val <- pacf(dane$lsz, lag.max = 15, plot = FALSE)$acf
+istotne_acf  <- which(abs(acf_val[1:15]) > pasmo)
+istotne_pacf <- which(abs(pacf_val) > pasmo)
+```
+
+Hipotezy wszystkich trzech testów: $H_0$: brak autokorelacji, $H_1$: występuje autokorelacja.
+
+- `Box.test()` bez dodatkowych argumentów to test Boxa-Pierce'a **tylko dla pierwszego
+  opóźnienia** (`r pv(bp$p.value)`). Dlatego dodatkowo wykonujemy test Ljunga-Boxa dla 10
+  opóźnień (`r pv(lb10$p.value)`) i 20 opóźnień (`r pv(lb20$p.value)`). We wszystkich
+  przypadkach nie ma podstaw do odrzucenia $H_0$: stopy zwrotu **nie są skorelowane
+  liniowo**. Nie oznacza to, że są *niezależne*. Dalej (test ARCH) okaże się, że
+  skorelowane są ich kwadraty, czyli zmienność.
+- ACF (autokorelacja między $r_t$ a $r_{t-k}$) w pierwszych 15 opóźnieniach nieznacznie
+  przekracza pasmo ufności tylko dla opóźnień `r paste(istotne_acf, collapse = " i ")`, co
+  sugeruje $q = 0$.
+- PACF przekracza pasmo ufności tylko dla opóźnienia `r paste(istotne_pacf, collapse = ", ")`.
+  Pojedyncze istotne opóźnienie tak odległe, bez istotnych opóźnień wcześniejszych, to
+  najpewniej szum statystyczny (przy 15 opóźnieniach i poziomie 5% około jedno
+  „istotne” opóźnienie może pojawić się przypadkiem). Wstępnie przyjmujemy więc $p = 0$;
+  $p = 14$ byłoby skrajnie przeparametryzowane.
+
+# Stacjonarność: test ADF
+
+Test Dickeya-Fullera (ADF) służy do formalnego badania stacjonarności i stopnia integracji.
+$H_0$: szereg ma pierwiastek jednostkowy (jest niestacjonarny), $H_1$: szereg jest
+stacjonarny. Test jest lewostronny: $H_0$ odrzucamy, gdy statystyka testowa jest
+**mniejsza** (bardziej ujemna) od wartości krytycznej. P-value z tabeli regresji
+(`Pr(>|t|)` przy `z.lag.1`) **nie** nadaje się do tej decyzji, bo przy $H_0$ statystyka
+nie ma rozkładu t-Studenta, tylko rozkład Dickeya-Fullera.
+
+Dla poziomu (logarytmu) cen stosujemy wariant z wyrazem wolnym i trendem
+(`type = "trend"`), żeby test nie pomylił dryfu z niestacjonarnością. Dla stóp zwrotu
+stosujemy wariant z wyrazem wolnym (`type = "drift"`). Liczbę opóźnień dobieramy
+kryterium AIC.
+
+```{r adf-poziomy}
+adf_poziom <- ur.df(log(dane$Zamkniecie), type = "trend", selectlags = "AIC")
+summary(adf_poziom)
+```
+
+```{r adf-stopy}
+adf_stopy <- ur.df(dane$lsz, type = "drift", selectlags = "AIC")
+summary(adf_stopy)
+```
+
+- **Logarytm cen:** statystyka $\tau_3$ = `r f(adf_poziom@teststat[1], 2)` >
+  `r f(adf_poziom@cval[1, 2], 2)` (wartość krytyczna 5%), więc nie ma podstaw do odrzucenia
+  $H_0$: ceny są **niestacjonarne** (mają pierwiastek jednostkowy).
+- **Stopy zwrotu (pierwsze różnice logarytmów cen):** $\tau_2$ =
+  `r f(adf_stopy@teststat[1], 2)` < `r f(adf_stopy@cval[1, 2], 2)`, więc odrzucamy $H_0$:
+  stopy zwrotu są **stacjonarne**. Ceny są zatem zintegrowane w stopniu pierwszym, I(1).
+
+Dlatego modelujemy stopy zwrotu (już zróżnicowany szereg) z $d = 0$.
+
+# Zmienne objaśniające
+
+## Kurs USD/PLN i indeks WIG
+
+- **Kurs USD/PLN:** CD PROJEKT większość przychodów osiąga ze sprzedaży za granicą,
+  w dużej mierze rozliczanej w USD, choć spółka raportuje w złotych.
+- **Indeks WIG:** stopa zwrotu całego rynku. Bez niej model przypisywałby kursowi
+  walutowemu i wydarzeniom ruchy, które w rzeczywistości są ruchami całej giełdy.
+  Wybieramy szeroki WIG, a nie WIG20 czy WIG-GAMES, bo udział CD PROJEKT w szerokim indeksie
+  jest najmniejszy. Porównujemy więc spółkę z rynkiem, a nie w dużej mierze z nią samą.
+
+Rynek walutowy działa także w dni, w które GPW jest zamknięta (np. 6 stycznia, Wielki
+Piątek). Dlatego **najpierw łączymy ceny zamknięcia z dni wspólnych dla wszystkich
+szeregów, a dopiero potem liczymy stopy zwrotu**. Dzięki temu wszystkie stopy zwrotu
+w danym wierszu dotyczą tego samego okresu (od poprzedniej sesji GPW do bieżącej).
+
+```{r usd-wig}
+wczytaj <- function(plik, nazwa) {
+  read.csv(plik) |>
+    mutate(Data = as.Date(Data)) |>
+    select(Data, Zamkniecie) |>
+    rename(!!nazwa := Zamkniecie)
+}
+
+dane_model <- read.csv("cdr_d.csv") |>
+  mutate(Data = as.Date(Data)) |>
+  inner_join(wczytaj("usdpln_d.csv", "usd_zamkniecie"), by = "Data") |>
+  inner_join(wczytaj("wig_d.csv", "wig_zamkniecie"), by = "Data") |>
+  arrange(Data) |>
+  mutate(lsz     = log(Zamkniecie / lag(Zamkniecie)),
+         usd_lsz = log(usd_zamkniecie / lag(usd_zamkniecie)),
+         wig_lsz = log(wig_zamkniecie / lag(wig_zamkniecie))) |>
+  slice(-1)
+
+# kontrola: każdy dzień sesyjny GPW ma notowanie USD/PLN i WIG, a stopy zwrotu CDR są takie same jak wcześniej
+nrow(dane_model) == nrow(dane)
+all.equal(dane_model$lsz, dane$lsz)
+```
+
+## Zmienna binarna: ważne wydarzenia
+
+Zmienna `wydarzenia` przyjmuje wartość 1 w **pierwszej sesji, na której rynek mógł
+zareagować** na daną informację. Jeśli komunikat pojawił się po zamknięciu sesji (lub
+wieczorem czasu polskiego), jest to sesja następnego dnia. Datę reakcji sprawdzamy też
+w danych: w dniu reakcji obroty są wyraźnie wyższe niż zwykle.
+
+| Data sesji | Wydarzenie |
+|---|---|
+| 2020-01-17 | pierwsze przesunięcie premiery *Cyberpunk 2077* (komunikat 16.01 po sesji) |
+| 2020-06-19 | drugie przesunięcie premiery (komunikat 18.06 po sesji) |
+| 2020-10-28 | trzecie przesunięcie premiery (komunikat 27.10 po sesji) |
+| 2020-12-10 | premiera *Cyberpunk 2077* |
+| 2022-02-15 | premiera aktualizacji *Cyberpunk 2077* (wersja next-gen, patch 1.5) |
+| 2022-10-04 | ogłoszenie długoterminowej strategii |
+| 2023-09-26 | premiera dodatku *Cyberpunk 2077: Phantom Liberty* |
+| 2024-12-13 | pierwszy zwiastun *Wiedźmina 4* (The Game Awards, 12.12 wieczorem) |
+
+```{r wydarzenia}
+daty_wydarzen <- as.Date(c("2020-01-17", "2020-06-19", "2020-10-28", "2020-12-10",
+                           "2022-02-15", "2022-10-04", "2023-09-26", "2024-12-13"))
+
+dane_model <- dane_model |>
+  mutate(wydarzenia = as.integer(Data %in% daty_wydarzen))
+
+sum(dane_model$wydarzenia) == length(daty_wydarzen)   # kontrola: każda data to dzień sesyjny
+
+# stopa zwrotu spółki i rynku oraz obroty w dniach wydarzeń (obroty jako wielokrotność mediany)
+dane_model |>
+  mutate(obroty_vs_mediana = round(Wolumen / median(Wolumen), 1)) |>
+  filter(wydarzenia == 1) |>
+  select(Data, lsz, wig_lsz, obroty_vs_mediana)
+```
+
+```{r wydarzenia-pomoc, include=FALSE}
+ev <- dane_model |> filter(wydarzenia == 1)
+n_ev <- nrow(ev)
+n_ev_spadki <- sum(ev$lsz < 0)
+lsz_1211 <- dane_model$lsz[dane_model$Data == as.Date("2020-12-11")]
+```
+
+Zmienna przyjmuje wartość 1 tylko w **`r n_ev` dniach**, w tym w `r n_ev_spadki` dniach
+spadków. Łączy przy tym wiadomości różnego rodzaju: przesunięcia premier (złe
+wiadomości), premiery i ogłoszenia strategii. Jej współczynnik mierzy więc **przeciętną**
+reakcję na „ważny dzień”, a nie wpływ konkretnego typu wydarzenia. Wnioski o jej wpływie
+należy traktować ostrożnie.
+
+Zmienna oznacza tylko pierwszą sesję reakcji. Największy spadek w całej próbie
+(`r pct(lsz_1211, 1)`, 11.12.2020) wypadł dzień **po** premierze *Cyberpunk 2077*, więc
+zmienna go nie obejmuje.
+
+# Rynek, kurs USD/PLN i COVID
+
+## Dlaczego w modelu musi być rynek
+
+Zanim zbudujemy modele szeregów czasowych, sprawdzamy prostą regresją liniową, jak stopa
+zwrotu CD PROJEKT zależy od kursu USD/PLN i od rynku. Stosujemy błędy standardowe odporne
+na zmienną wariancję (HC1), bo stopy zwrotu mają efekt ARCH.
+
+```{r regresja-rynek}
+regresja <- function(dane, formula) {
+  m <- lm(formula, data = dane)
+  ct <- coeftest(m, vcov = vcovHC(m, type = "HC1"))
+  tibble(zmienna = rownames(ct)[-1], wspolczynnik = ct[-1, 1], p_value = ct[-1, 4])
+}
+
+reg_usd <- regresja(dane_model, lsz ~ usd_lsz)
+reg_wig <- regresja(dane_model, lsz ~ wig_lsz)
+reg_oba <- regresja(dane_model, lsz ~ usd_lsz + wig_lsz)
+
+bind_rows(`tylko USD/PLN` = reg_usd, `tylko WIG` = reg_wig, `USD/PLN + WIG` = reg_oba,
+          .id = "model") |>
+  mutate(across(where(is.numeric), \(x) round(x, 4)))
+
+kor_usd_wig <- cor(dane_model$usd_lsz, dane_model$wig_lsz)
+kor_usd_wig
+```
+
+```{r regresja-rynek-pomoc, include=FALSE}
+b <- function(reg, z, kol = "wspolczynnik") reg[[kol]][reg$zmienna == z]
+```
+
+- Sam kurs USD/PLN ma współczynnik **`r f(b(reg_usd, "usd_lsz"), 2)`**
+  (`r pv(b(reg_usd, "usd_lsz", "p_value"))`): pozornie osłabienie złotego szkodzi spółce.
+- Kurs USD/PLN i WIG są jednak ze sobą skorelowane (korelacja dziennych stóp zwrotu
+  `r f(kor_usd_wig, 2)`): gdy dolar się umacnia, polska giełda zwykle spada. Bez rynku
+  w modelu kurs walutowy przejmuje część ruchów całej giełdy.
+- Po dodaniu WIG współczynnik przy USD/PLN zmienia znak na
+  **`r f(b(reg_oba, "usd_lsz"), 2)`** (`r pv(b(reg_oba, "usd_lsz", "p_value"))`). Przy
+  tym samym zachowaniu rynku **słabszy złoty jest dla spółki korzystny**, czego można
+  oczekiwać po firmie zarabiającej głównie w walutach obcych.
+- Wrażliwość na rynek (beta) wynosi `r f(b(reg_oba, "wig_lsz"), 2)`: zmiana WIG o 1%
+  wiąże się średnio ze zmianą kursu CD PROJEKT o około `r f(b(reg_oba, "wig_lsz"), 2)`%.
+
+## Zależności zmieniają się w czasie
+
+```{r okresy}
+dane_model <- dane_model |>
+  mutate(okres = case_when(
+    Data <= as.Date("2020-02-19") ~ "1. przed COVID (do 19.02.2020)",
+    Data <= as.Date("2020-06-30") ~ "2. szok COVID (20.02-30.06.2020)",
+    Data <= as.Date("2021-12-31") ~ "3. reszta 2020-2021",
+    TRUE                          ~ "4. 2022-2025"
+  ))
+
+okresy <- dane_model |>
+  group_by(okres) |>
+  group_modify(\(x, ...) regresja(x, lsz ~ usd_lsz + wig_lsz) |> mutate(n = nrow(x))) |>
+  ungroup() |>
+  pivot_wider(names_from = zmienna, values_from = c(wspolczynnik, p_value))
+
+okresy |> mutate(across(where(is.numeric), \(x) round(x, 3)))
+```
+
+```{r okresy-pomoc, include=FALSE}
+ok <- function(nr, kol) okresy[[kol]][startsWith(okresy$okres, paste0(nr, "."))]
+```
+
+- **Kurs USD/PLN** miał dodatni i istotny wpływ w czasie szoku COVID
+  (`r f(ok(2, "wspolczynnik_usd_lsz"), 2)`, `r pv(ok(2, "p_value_usd_lsz"))`) i w reszcie
+  lat 2020–2021 (`r f(ok(3, "wspolczynnik_usd_lsz"), 2)`, `r pv(ok(3, "p_value_usd_lsz"))`).
+  W latach 2022–2025 wpływ praktycznie zniknął (`r f(ok(4, "wspolczynnik_usd_lsz"), 2)`,
+  `r pv(ok(4, "p_value_usd_lsz"))`).
+- **Wrażliwość na rynek** jest wysoka we wszystkich okresach: od
+  `r f(min(okresy$wspolczynnik_wig_lsz), 2)` do `r f(max(okresy$wspolczynnik_wig_lsz), 2)`.
+- Okres przed COVID jest bardzo krótki (n = `r ok(1, "n")`), więc jego wyniki są bardzo
+  niepewne.
+
+Jeden współczynnik dla całego okresu 2020–2025 uśrednia więc okresy, w których zależności
+są różne. Jest to zgodne z niestabilnością parametrów, którą pokaże test Nybloma.
+
+## COVID: dwie strony tego samego okresu
+
+Pandemia działała na spółkę w dwie strony. Z jednej strony gospodarka i giełdy przeżyły
+gwałtowny szok. Z drugiej strony zamknięcie w domach wywołało boom na gry, rozrywkę
+cyfrową i usługi internetowe.
+
+```{r covid}
+skumulowana <- function(od, do) {
+  dane_model |>
+    filter(Data >= as.Date(od), Data <= as.Date(do)) |>
+    summarise(`CD PROJEKT` = exp(sum(lsz)) - 1, WIG = exp(sum(wig_lsz)) - 1)
+}
+
+covid <- bind_rows(
+  `krach (20.02-23.03.2020)`        = skumulowana("2020-02-20", "2020-03-23"),
+  `cały szok (20.02-30.06.2020)`    = skumulowana("2020-02-20", "2020-06-30"),
+  .id = "okres"
+)
+covid |> mutate(across(where(is.numeric), \(x) round(100 * x, 1)))
+```
+
+```{r covid-wykres}
+dane_model |>
+  filter(Data <= as.Date("2020-12-31")) |>
+  mutate(`CD PROJEKT` = 100 * exp(cumsum(lsz)), WIG = 100 * exp(cumsum(wig_lsz))) |>
+  pivot_longer(c(`CD PROJEKT`, WIG), names_to = "szereg", values_to = "indeks") |>
+  ggplot(aes(Data, indeks, colour = szereg)) +
+  annotate("rect", xmin = as.Date("2020-02-20"), xmax = as.Date("2020-06-30"),
+           ymin = -Inf, ymax = Inf, alpha = 0.15) +
+  geom_line() +
+  geom_hline(yintercept = 100, linetype = "dashed", colour = "grey50") +
+  scale_colour_manual(values = c(`CD PROJEKT` = "steelblue", WIG = "grey30")) +
+  labs(title = "CD PROJEKT i WIG w 2020 r. (3.01.2020 = 100)",
+       subtitle = "zacieniowany okres: szok COVID (20.02-30.06.2020)",
+       x = NULL, y = NULL, colour = NULL) +
+  theme_minimal()
+```
+
+```{r covid-pomoc, include=FALSE}
+kr <- covid[1, ]; ca <- covid[2, ]
+```
+
+- **„Gospodarka oszalała”:** w czasie krachu spółka spadała razem z rynkiem
+  (`r pct(kr$"CD PROJEKT", 1)` wobec `r pct(kr$WIG, 1)` dla WIG). Wrażliwość na rynek
+  w okresie szoku (`r f(ok(2, "wspolczynnik_wig_lsz"), 2)`) była taka sama jak w innych
+  okresach. Z dnia na dzień akcje nadal reagowały na nastroje całej giełdy.
+- **„Boom na gry”:** do tego doszedł silny wzrost niezależny od rynku. W całym okresie
+  szoku CD PROJEKT zyskał `r pct(ca$"CD PROJEKT", 1)`, a WIG stracił
+  `r pct(-ca$WIG, 1)`. Spółka wyprzedziła indeks o około
+  `r f(100 * (ca$"CD PROJEKT" - ca$WIG), 0)` p.p. Część tego wzrostu mogło też wywołać
+  oczekiwanie na premierę *Cyberpunk 2077*.
+
+Oba efekty widać w tym samym szeregu: wrażliwość na rynek opisuje „gospodarkę”,
+a nadwyżka stopy zwrotu ponad rynek opisuje „boom”.
+
+# Podział na próbę uczącą i testową
+
+Ostatni miesiąc notowań (grudzień 2025) odkładamy jako próbę testową do oceny prognoz.
+
+```{r podzial}
+max_date <- max(dane_model$Data)
+cut_date <- max_date %m-% months(1)
+
+dane_train <- dane_model |> filter(Data <= cut_date)
+dane_test  <- dane_model |> filter(Data >  cut_date)
+
+c(uczaca = nrow(dane_train), testowa = nrow(dane_test))
+range(dane_test$Data)
+```
+
+# Model ARIMAX
+
+## Model z rynkiem
+
+Pracujemy na stopach zwrotu, które są stacjonarne, więc $d = 0$. Z ACF i PACF wynikało
+$p = 0$, $q = 0$. Rząd modelu sprawdzamy funkcją `auto.arima()`, z trzema regresorami:
+kursem USD/PLN, indeksem WIG i zmienną wydarzeń.
+
+```{r arimax}
+xreg_train <- as.matrix(dane_train[, c("usd_lsz", "wig_lsz", "wydarzenia")])
+
+model_arimax <- auto.arima(
+  dane_train$lsz,
+  d = 0,                 # stopy zwrotu są już stacjonarne
+  xreg = xreg_train,
+  ic = "aicc",           # kryterium Akaikego z poprawką na małą próbę
+  stepwise = FALSE,      # przeszukanie pełnej siatki modeli zamiast krokowego
+  approximation = FALSE  # dokładna metoda największej wiarygodności przy wyborze modelu
+)
+
+summary(model_arimax)
+ct_arimax <- coeftest(model_arimax)
+ct_arimax
+checkresiduals(model_arimax)
+```
+
+```{r arimax-pomoc, include=FALSE}
+ord <- arimaorder(model_arimax)
+co <- coef(model_arimax)
+lb_arimax <- Box.test(residuals(model_arimax), lag = 10, type = "Ljung-Box", fitdf = sum(ord[c(1, 3)]))
+```
+
+- `auto.arima()` wybiera **ARIMA(`r paste(ord, collapse = ",")`)**: po uwzględnieniu rynku
+  nie są potrzebne żadne składniki AR ani MA. Reszty nie są skorelowane (test
+  Ljunga-Boxa, `r pv(lb_arimax$p.value)`). Jest to zgodne z ACF i PACF stóp zwrotu.
+- **WIG:** współczynnik `r f(co["wig_lsz"], 2)` (`r pv(ct_arimax["wig_lsz", 4])`).
+- **USD/PLN:** współczynnik `r f(co["usd_lsz"], 2)` (`r pv(ct_arimax["usd_lsz", 4])`).
+  Wzrost kursu USD/PLN o 1% (osłabienie złotego) przy tym samym zachowaniu rynku wiąże się
+  ze wzrostem stopy zwrotu akcji o około `r f(co["usd_lsz"], 2)` p.p.
+- **Wydarzenia:** współczynnik `r f(co["wydarzenia"], 4)`
+  (`r pv(ct_arimax["wydarzenia", 4])`). W dniach wydarzeń stopa zwrotu była średnio niższa
+  o około `r f(abs(100 * co["wydarzenia"]), 1)` p.p. niż wynikałoby z zachowania rynku
+  i kursu walutowego. To **duży** efekt, większy niż jedno dzienne odchylenie standardowe
+  (`r pct(sd(dane$lsz), 1)`). Przy `r n_ev` obserwacjach i mieszaniu różnych typów
+  wiadomości nie należy jednak wyciągać z niego wniosków o konkretnym rodzaju wydarzeń.
+
+**Uwaga:** błędy standardowe w ARIMAX zakładają stałą wariancję składnika losowego. Test
+ARCH poniżej pokazuje, że to założenie nie jest spełnione, więc p-value z tego modelu są
+zbyt optymistyczne. Wiarygodną ocenę istotności daje dopiero model GARCH.
+
+## Heteroskedastyczność i rozkład reszt
+
+```{r arimax-arch}
+reszty <- residuals(model_arimax)
+
+acf(reszty^2, main = "ACF dla kwadratów reszt (ARIMAX z rynkiem)")
+
+# Test ARCH-LM dla dwóch różnych liczb opóźnień; H0: brak efektu ARCH (stała wariancja reszt)
+test_arch_5  <- FinTS::ArchTest(reszty, lags = 5)
+test_arch_10 <- FinTS::ArchTest(reszty, lags = 10)
+test_arch_5
+test_arch_10
+
+# Test Jarque-Bera; H0: reszty mają rozkład normalny
+test_jb <- jarque.bera.test(reszty)
+test_jb
+```
+
+- Wiele słupków ACF kwadratów reszt wykracza poza pasmo ufności, czyli kwadraty reszt są
+  skorelowane. Widać efekt **skupiania zmienności**: po dniach dużych wahań następują
+  kolejne dni dużych wahań. Test ARCH-LM dla 5 i 10 opóźnień daje
+  `r pv(max(test_arch_5$p.value, test_arch_10$p.value))`, więc wariancja reszt zmienia się
+  w czasie. To uzasadnia równanie wariancji typu GARCH.
+- Test Jarque-Bera: `r pv(test_jb$p.value)`, więc reszty nie mają rozkładu normalnego.
+  Klasyczny GARCH z normalnym rozkładem błędu **niedoszacowywałby ryzyka**
+  (prawdopodobieństwa skrajnych zmian). Dlatego przyjmujemy rozkład t-Studenta.
+
+## Co się dzieje bez rynku
+
+Dla porównania budujemy ten sam model bez indeksu WIG, tylko z kursem USD/PLN
+i wydarzeniami.
+
+```{r arimax-bez-rynku}
+xreg_bez_wig <- xreg_train[, c("usd_lsz", "wydarzenia")]
+
+model_bez_wig <- auto.arima(dane_train$lsz, d = 0, xreg = xreg_bez_wig, ic = "aicc",
+                            stepwise = FALSE, approximation = FALSE)
+model_bez_wig
+coeftest(model_bez_wig)
+
+model_202 <- Arima(dane_train$lsz, order = c(2, 0, 2), xreg = xreg_bez_wig)
+model_101 <- Arima(dane_train$lsz, order = c(1, 0, 1), xreg = xreg_bez_wig)
+model_000 <- Arima(dane_train$lsz, order = c(0, 0, 0), xreg = xreg_bez_wig)
+
+# odwrotności pierwiastków wielomianów AR (1 - φ1 L - φ2 L^2) i MA (1 + θ1 L + θ2 L^2) w ARIMA(2,0,2)
+# moduł < 1: wewnątrz koła jednostkowego (AR: stacjonarny, MA: odwracalny)
+ar_inv <- 1 / polyroot(c(1, -coef(model_202)[c("ar1", "ar2")]))
+ma_inv <- 1 / polyroot(c(1,  coef(model_202)[c("ma1", "ma2")]))
+tibble(
+  wielomian = c("AR", "AR", "MA", "MA"),
+  odwrotny_pierwiastek = format(round(c(ar_inv, ma_inv), 3)),
+  modul = round(Mod(c(ar_inv, ma_inv)), 3)
+)
+
+porownanie <- tibble(
+  model = c("z WIG: ARIMA(0,0,0)", "bez WIG: auto.arima", "bez WIG: ARIMA(2,0,2)",
+            "bez WIG: ARIMA(1,0,1)", "bez WIG: ARIMA(0,0,0)"),
+  AICc = c(model_arimax$aicc, model_bez_wig$aicc, model_202$aicc, model_101$aicc, model_000$aicc),
+  BIC  = c(model_arimax$bic,  model_bez_wig$bic,  model_202$bic,  model_101$bic,  model_000$bic)
+)
+porownanie
+
+# Czy sam WIG ma autokorelację? (gdyby miał, składniki ARMA w modelu bez rynku mogłyby ją naśladować)
+lb_wig <- Box.test(dane_train$wig_lsz, lag = 10, type = "Ljung-Box")
+lb_wig
+```
+
+```{r arimax-bez-rynku-pomoc, include=FALSE}
+ord_bez <- arimaorder(model_bez_wig)
+co_bez <- coef(model_bez_wig)
+```
+
+- Bez rynku `auto.arima()` wybiera ARIMA(`r paste(ord_bez, collapse = ",")`) z bardzo
+  istotnymi parametrami. Jednak ar2 = `r f(co_bez["ar2"])` i ma2 = `r f(co_bez["ma2"])`
+  (podobnie ar1 i ma1) mają prawie równe wartości bezwzględne o przeciwnych znakach.
+  Pierwiastki AR i MA się znoszą, a model jest w rzeczywistości bliski białemu szumowi.
+- To samo widać w ARIMA(2,0,2): odwrotne pierwiastki AR i MA leżą niemal w tym samym
+  miejscu (tabela powyżej). Taki model jest źle identyfikowalny: ten sam proces można
+  opisać wieloma kombinacjami parametrów, a oszacowania są niestabilne (na innym
+  komputerze lub przy nieco innych danych optymalizator znajduje inne wartości).
+- Sam WIG nie ma istotnej autokorelacji (test Ljunga-Boxa, `r pv(lb_wig$p.value)`), więc
+  składniki ARMA w modelu bez rynku nie odtwarzały dynamiki rynku. Były raczej
+  dopasowaniem do przypadkowych wzorców w resztach. Po dodaniu WIG wariancja reszt
+  wyraźnie spada ($\sigma^2$ z `r f(1e4 * model_bez_wig$sigma2, 2)` do
+  `r f(1e4 * model_arimax$sigma2, 2)` $\cdot 10^{-4}$), a takie wzorce przestają
+  poprawiać dopasowanie na tyle, żeby `auto.arima()` je wybrał.
+- Model z rynkiem ma dużo niższe AICc i BIC niż każdy model bez rynku (tabela
+  `porownanie`). Indeks WIG wyjaśnia więc znacznie więcej niż jakiekolwiek składniki ARMA.
+
+# Model ARIMAX(0,0,0)-GARCHX(1,1) z rozkładem t-Studenta
+
+W modelu ARIMAX zakładamy, że składnik losowy $\varepsilon_t$ jest białym szumem o stałej
+wariancji. W modelu łączonym rozbijamy go na dwie składowe:
+$\varepsilon_t = \sqrt{h_t}\, z_t$, gdzie
+
+- $h_t$ to zmienna w czasie wariancja warunkowa (poziom ryzyka w dniu $t$),
+- $z_t$ to standaryzowany błąd losowy o średniej 0 i wariancji 1, w tym przypadku
+  z rozkładu t-Studenta.
+
+Zgodnie z wynikiem `auto.arima()` równanie średniej nie ma składników ARMA.
+
+```{r garch}
+spec_garch <- ugarchspec(
+  # Równanie średniej: stała + kurs USD/PLN, WIG i wydarzenia
+  # (jaka będzie oczekiwana stopa zwrotu akcji w dniu t?)
+  mean.model = list(
+    armaOrder = c(0, 0),
+    include.mean = TRUE,
+    external.regressors = xreg_train
+  ),
+  # Równanie wariancji: GARCH(1,1) z wpływem wydarzeń na zmienność
+  # (jakie jest ryzyko / zmienność notowań w dniu t?)
+  variance.model = list(
+    model = "sGARCH",
+    garchOrder = c(1, 1),
+    external.regressors = as.matrix(dane_train$wydarzenia)
+  ),
+  # Rozkład błędów: t-Studenta (uwzględnia grube ogony)
+  distribution.model = "std"
+)
+
+# Estymacja metodą największej wiarygodności;
+# solver "hybrid" próbuje kolejnych algorytmów optymalizacji, aż któryś osiągnie zbieżność
+fit_garch <- ugarchfit(spec = spec_garch, data = dane_train$lsz, solver = "hybrid")
+
+show(fit_garch)
+```
+
+Jak działa model krok po kroku:
+
+1. Równanie średniej wyznacza oczekiwaną stopę zwrotu na podstawie zachowania rynku,
+   kursu USD/PLN i kalendarza wydarzeń.
+2. Liczona jest różnica między rzeczywistą stopą zwrotu a tą wartością (błąd
+   $\varepsilon_t$).
+3. Kwadrat tego błędu trafia do równania GARCHX, które ustala wariancję $h_{t+1}$ na kolejny
+   dzień.
+4. Gdy na rynku są turbulencje, $h_t$ rośnie i przedziały ufności prognoz się poszerzają.
+   W spokojnych okresach się zawężają.
+
+```{r garch-pomoc, include=FALSE}
+rc <- fit_garch@fit$robust.matcoef
+pers <- persistence(fit_garch)
+hl <- halflife(fit_garch)
+nyb <- nyblom(fit_garch)
+nyb_ind <- nyb$IndividualStat[, 1]
+nyb_niest <- names(nyb_ind)[nyb_ind > nyb$IndividualCritical["5%"]]
+sb <- signbias(fit_garch)
+```
+
+## Interpretacja
+
+Korzystamy z **odpornych błędów standardowych** (*Robust Standard Errors*). Zmienną
+wariancję modeluje już równanie GARCH; odporne błędy chronią natomiast przed tym, że
+przyjęty rozkład błędu (t-Studenta) nie jest dokładnie prawdziwy. Regresory w wydruku:
+`mxreg1` = USD/PLN, `mxreg2` = WIG, `mxreg3` = wydarzenia; `vxreg1` = wydarzenia
+w równaniu wariancji.
+
+**Równanie średniej**
+
+- Stała `mu` jest nieistotna (`r pv(rc["mu", 4])`): poza wpływem rynku, kursu i wydarzeń
+  spółka nie miała systematycznej nadwyżki ani niedoboru stopy zwrotu.
+- `mxreg2` (WIG) = `r f(rc["mxreg2", 1], 2)` (`r pv(rc["mxreg2", 4])`): rynek jest
+  zdecydowanie najważniejszym czynnikiem.
+- `mxreg1` (USD/PLN) = `r f(rc["mxreg1", 1], 2)` (`r pv(rc["mxreg1", 4])`). Znak jest
+  taki sam jak w ARIMAX, ale efekt jest słabszy i na poziomie 5% nieistotny. Model
+  z rozkładem t-Studenta nadaje mniejszą wagę skrajnym dniom, a dodatni wpływ kursu był
+  silny głównie w burzliwych latach 2020–2021.
+- `mxreg3` (wydarzenia) = `r f(rc["mxreg3", 1], 4)` (`r pv(rc["mxreg3", 4])`). Po
+  uwzględnieniu rynku wydarzenia obniżają stopę zwrotu średnio o około
+  `r f(abs(100 * rc["mxreg3", 1]), 1)` p.p. W modelu GARCH bez rynku ten sam efekt jest
+  nieistotny (porównanie w następnym punkcie): ruchy giełdy go zasłaniały.
+
+**Równanie wariancji**
+
+- `alpha1` = `r f(rc["alpha1", 1])` (istotna): wyraźna reakcja wariancji na szok z dnia
+  poprzedniego.
+- `beta1` = `r f(rc["beta1", 1])` (istotna): pamięć poziomu ryzyka z dnia poprzedniego.
+- $\alpha_1 + \beta_1$ = `r f(pers)` < 1, więc proces wariancji jest stacjonarny. Okres
+  połowicznego wygasania szoku zmienności wynosi około `r f(hl, 1)` dnia. Jak na dzienne
+  stopy zwrotu z akcji to **umiarkowana** trwałość (często spotyka się wartości 0,95–0,99).
+- `vxreg1` (wydarzenia w równaniu wariancji) = `r f(rc["vxreg1", 1], 4)`
+  (`r pv(rc["vxreg1", 4])`): w dniach wydarzeń zmienność jest wyższa.
+- `shape` (liczba stopni swobody rozkładu t) = `r f(rc["shape", 1], 2)`. Tak mała wartość
+  potwierdza bardzo grube ogony. Kurtoza rozkładu t jest skończona dopiero przy liczbie
+  stopni swobody większej od 4, więc jesteśmy na samej granicy.
+
+**Diagnostyka**
+
+- Ważony test Ljunga-Boxa dla standaryzowanych reszt i ich kwadratów: p-value > 0,05 przy
+  wszystkich opóźnieniach. Nie ma autokorelacji reszt ani ich kwadratów.
+- Ważony test ARCH-LM: p-value > 0,05 przy wszystkich opóźnieniach, więc model usunął efekt
+  ARCH.
+- Test *sign bias*: łącznie nieistotny (`r pv(sb["Joint Effect", "prob"])`). Nie ma
+  asymetrii reakcji zmienności na dobre i złe wiadomości, więc symetryczny sGARCH jest
+  wystarczający (EGARCH ani GJR-GARCH nie są potrzebne).
+- Test dopasowania Pearsona: p-value > 0,05 we wszystkich grupach, więc nie ma podstaw,
+  by odrzucić rozkład t-Studenta dla standaryzowanych reszt.
+- **Test stabilności Nybloma:** statystyka łączna `r f(nyb$JointStat)` jest większa od
+  wartości krytycznej na poziomie 1% (`r f(nyb$JointCritical["1%"], 2)`). Parametry **nie
+  są stabilne w czasie**. Indywidualnie niestabilne (powyżej wartości krytycznej 5%) są:
+  `r paste(nyb_niest, collapse = ", ")`. Jest to zgodne z rozdziałem o okresach: inne
+  zależności obowiązywały w czasie COVID i po premierze *Cyberpunk 2077*, a inne
+  w spokojniejszych latach 2024–2025.
+
+## Porównanie z innymi wariantami
+
+```{r garch-porownanie}
+wariant <- function(arma, xreg) {
+  spec <- ugarchspec(
+    mean.model = list(armaOrder = arma, include.mean = TRUE, external.regressors = xreg),
+    variance.model = list(model = "sGARCH", garchOrder = c(1, 1),
+                          external.regressors = as.matrix(dane_train$wydarzenia)),
+    distribution.model = "std"
+  )
+  ugarchfit(spec = spec, data = dane_train$lsz, solver = "hybrid")
+}
+
+fit_arma11     <- wariant(c(1, 1), xreg_train)
+fit_bez_wig    <- wariant(c(1, 1), xreg_bez_wig)   # wersja bez rynku (mxreg1 = USD/PLN, mxreg2 = wydarzenia)
+
+ic <- cbind(
+  `z WIG, ARMA(0,0)`   = infocriteria(fit_garch)[, 1],
+  `z WIG, ARMA(1,1)`   = infocriteria(fit_arma11)[, 1],
+  `bez WIG, ARMA(1,1)` = infocriteria(fit_bez_wig)[, 1]
+)
+round(ic, 4)
+
+# wydarzenia w równaniu średniej modelu bez rynku
+round(fit_bez_wig@fit$robust.matcoef["mxreg2", ], 4)
+```
+
+- Dodanie WIG wyraźnie poprawia oba kryteria informacyjne względem modelu bez rynku.
+- W modelu bez rynku wydarzenia w równaniu średniej są nieistotne
+  (`r pv(fit_bez_wig@fit$robust.matcoef["mxreg2", 4])`), a z rynkiem istotne
+  (`r pv(rc["mxreg3", 4])`).
+- Składniki ARMA(1,1) przy modelu z rynkiem praktycznie nie zmieniają AIC, a BIC (który
+  mocniej karze za liczbę parametrów) wskazuje na model bez nich. Zostajemy więc przy
+  ARMA(0,0), zgodnie z `auto.arima()`.
+
+# Prognoza krocząca
+
+Prognozujemy stopę zwrotu na jeden dzień naprzód dla każdego dnia próby testowej.
+Parametry są ponownie szacowane co 5 dni (tydzień giełdowy) na rozszerzającym się oknie
+danych.
+
+```{r prognoza}
+spec_roll <- ugarchspec(
+  mean.model = list(
+    armaOrder = c(0, 0),
+    include.mean = TRUE,
+    external.regressors = as.matrix(dane_model[, c("usd_lsz", "wig_lsz", "wydarzenia")])
+  ),
+  variance.model = list(
+    model = "sGARCH",
+    garchOrder = c(1, 1),
+    external.regressors = as.matrix(dane_model$wydarzenia)
+  ),
+  distribution.model = "std"
+)
+
+roll_fit <- ugarchroll(
+  spec = spec_roll,
+  data = dane_model$lsz,
+  n.ahead = 1,
+  forecast.length = nrow(dane_test),
+  refit.every = 5,              # aktualizacja parametrów co 5 dni
+  refit.window = "recursive",   # okno rozszerzające się o nowe dni
+  solver = "hybrid"
+)
+
+df_forecast <- as.data.frame(roll_fit) |>
+  mutate(Data = dane_test$Data, .before = 1)
+
+y_real     <- df_forecast$Realized
+y_pred     <- df_forecast$Mu
+sigma_pred <- df_forecast$Sigma
+
+# 95% przedział z kwantylem standaryzowanego rozkładu t (a nie 1,96 z rozkładu normalnego)
+kw <- sapply(df_forecast$Shape, function(s) qdist("std", p = 0.975, shape = s))
+
+# (a) przedział warunkowy: środek z równania średniej (używa WIG i USD/PLN z dnia t)
+w_przedziale <- abs(y_real - y_pred) <= kw * sigma_pred
+# (b) przedział ex ante: środek 0, szerokość z prognozy wariancji (znanej na koniec dnia t-1)
+w_przedziale_ex_ante <- abs(y_real) <= kw * sigma_pred
+
+rmse <- sqrt(mean((y_real - y_pred)^2))
+mae  <- mean(abs(y_real - y_pred))
+trafienia <- sum(sign(y_real) == sign(y_pred))
+mda  <- trafienia / length(y_real) * 100
+
+# Prognoza naiwna (stopa zwrotu = 0) jako punkt odniesienia
+rmse_0 <- sqrt(mean(y_real^2))
+mae_0  <- mean(abs(y_real))
+
+tibble(
+  miara = c("RMSE", "MAE", "MDA (trafność kierunku)",
+            "pokrycie 95%: przedział warunkowy", "pokrycie 95%: przedział ex ante"),
+  model = c(rmse, mae, mda / 100, mean(w_przedziale), mean(w_przedziale_ex_ante)),
+  prognoza_naiwna = c(rmse_0, mae_0, NA, NA, NA)
+) |> mutate(across(where(is.numeric), \(x) round(x, 4)))
+
+test_mda <- binom.test(trafienia, length(y_real), p = 0.5, alternative = "greater")
+test_mda
+```
+
+```{r prognoza-opoznienie}
+# Czy kurs USD/PLN i WIG z dnia poprzedniego (znane w chwili prognozy) wyjaśniają stopy zwrotu?
+ct_lag <- lm(lsz ~ lag(usd_lsz) + lag(wig_lsz) + wydarzenia, data = dane_model) |>
+  coeftest(vcov. = vcovHC, type = "HC1")
+ct_lag
+```
+
+**Najważniejsze zastrzeżenie:** w prognozie na dzień $t$ model korzysta ze stóp zwrotu
+WIG i USD/PLN z **tego samego dnia** $t$, które w chwili prognozy (na koniec dnia $t-1$)
+nie są jeszcze znane. Prognoza średniej jest więc *warunkowa* („jaka byłaby stopa zwrotu
+CD PROJEKT, gdyby rynek i kurs zmieniły się tak, jak się zmieniły”), a nie prognozą
+ex ante. Po dodaniu WIG ma to duże znaczenie, bo rynek wyjaśnia dużą część dziennych zmian.
+
+- **Prognoza warunkowa:** RMSE `r pct(rmse, 3)` i MAE `r pct(mae, 3)` wobec
+  `r pct(rmse_0, 3)` i `r pct(mae_0, 3)` dla prognozy naiwnej („stopa zwrotu = 0”), czyli
+  błąd mniejszy o około `r f(100 * (1 - rmse / rmse_0), 0)`% (RMSE). Trafność kierunku
+  `r f(mda, 1)`% (`r trafienia` z `r length(y_real)` dni, test dwumianowy
+  `r pv(test_mda$p.value)`). Ta poprawa pochodzi jednak z wiedzy o zachowaniu rynku tego
+  samego dnia i **nie oznacza, że model umie przewidywać kurs**.
+- **Prawdziwa prognoza ex ante:** stopy zwrotu WIG i USD/PLN z dnia poprzedniego nie mają
+  istotnego wpływu (`r pv(ct_lag["lag(usd_lsz)", 4])` i `r pv(ct_lag["lag(wig_lsz)", 4])`),
+  a stopy zwrotu nie mają autokorelacji. Ex ante model nie przewiduje więc kierunku lepiej
+  niż prognoza naiwna.
+- **Prognoza ryzyka jest natomiast ex ante:** wariancja na dzień $t$ zależy tylko od
+  informacji z dni wcześniejszych. Przedział ex ante (środek 0, szerokość z prognozy
+  GARCH) pokrył `r sum(w_przedziale_ex_ante)` z `r length(y_real)` dni
+  (`r f(100 * mean(w_przedziale_ex_ante), 1)`%), a przedział warunkowy
+  `r sum(w_przedziale)` z `r length(y_real)`. Przy `r length(y_real)` obserwacjach to
+  tylko wstępny sygnał. Rzetelna ocena (np. testy VaR Kupca i Christoffersena) wymagałaby
+  znacznie dłuższego okresu testowego.
+
+# Wnioski
+
+- Ceny akcji CD PROJEKT są niestacjonarne, a logarytmiczne stopy zwrotu stacjonarne.
+  Rozkład stóp zwrotu ma bardzo grube ogony i lekką asymetrię lewostronną.
+- **Najważniejszym czynnikiem jest rynek.** Bez indeksu WIG model błędnie przypisywał
+  kursowi walutowemu ujemny wpływ i potrzebował pozornych, wzajemnie znoszących się
+  składników ARMA. Po dodaniu WIG wystarcza model bez składników ARMA.
+- **Słabszy złoty jest dla spółki korzystny** przy tym samym zachowaniu rynku, ale efekt
+  był wyraźny tylko w latach 2020–2021. W latach 2022–2025 praktycznie zniknął.
+- **COVID działał w dwie strony:** w czasie krachu spółka spadała razem z rynkiem, ale
+  w całym okresie szoku wyraźnie go wyprzedziła, najpewniej dzięki boomowi na gry (i
+  oczekiwaniu na premierę *Cyberpunk 2077*).
+- **Ważne wydarzenia** obniżały stopę zwrotu ponad to, co wynika z zachowania rynku,
+  i zwiększały zmienność. Opiera się to jednak na `r n_ev` dniach różnego rodzaju.
+- Model GARCH(1,1) z rozkładem t-Studenta dobrze opisuje skupianie zmienności i grube
+  ogony, ale jego parametry nie są stabilne w czasie (test Nybloma).
+- Model nie przewiduje kierunku zmian ex ante. Jest przydatny do opisu zależności od rynku
+  i kursu oraz do prognozowania ryzyka (wariancji).
